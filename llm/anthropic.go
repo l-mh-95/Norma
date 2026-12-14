@@ -11,6 +11,11 @@ import (
 
 type anthropicProvider struct{ cfg Config }
 
+// SupportsVision reports the configured image capability. The Anthropic Messages
+// API takes image blocks natively, so the only question is whether the model is
+// declared vision-capable — see Config.Vision.
+func (p *anthropicProvider) SupportsVision() bool { return p.cfg.Vision }
+
 type anthropicSystemBlock struct {
 	Type         string         `json:"type"`
 	Text         string         `json:"text"`
@@ -65,7 +70,7 @@ func (p *anthropicProvider) buildBody(req CompletionRequest, stream bool) ([]byt
 	thinkingEnabled := thinkingType == "enabled" || thinkingType == "adaptive"
 	body := anthropicReq{
 		Model:         p.cfg.Model,
-		Messages:      mergeAdjacentSameRole(filterThinkingBlocks(req.Messages, thinkingEnabled)),
+		Messages:      mergeAdjacentSameRole(filterThinkingBlocks(p.cfg.requestMessages(req.Messages), thinkingEnabled)),
 		MaxTokens:     maxTok,
 		Temperature:   req.Temperature,
 		StopSequences: req.Stop,

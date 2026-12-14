@@ -26,7 +26,10 @@ import (
 // Options configures a Session (FR-07).
 type Options struct {
 	// Provider is the LLM backend (any Anthropic- or OpenAI-format endpoint, or
-	// a custom implementation).
+	// a custom implementation). Its declared image capability
+	// (llm.Config.Vision, or a custom Provider implementing
+	// llm.VisionProvider) is what enables image reading for the session's tools;
+	// nothing else has to be configured.
 	Provider llm.Provider
 
 	// SystemPrompt is the host-controlled system prompt, in segments. The SDK
@@ -256,6 +259,13 @@ type Session struct {
 	writer    *transcript.Writer
 	tasks     *tool.Manager
 	unlock    *tool.UnlockSet // deferred-tool call gate (nil when no deferred tools)
+	// vision mirrors the provider's declared image capability (llm.Config.Vision).
+	// It gates image-producing tools and is forwarded to the loop; false means the
+	// model is text-only, and attachments are projected away at the provider
+	// boundary rather than sent.
+	vision bool
+	// visionWarned makes the "attachments but no vision" warning once-per-session.
+	visionWarned bool
 }
 
 // NewSession builds a Session, applying defaults.
@@ -267,7 +277,7 @@ func NewSession(opts Options) *Session {
 	if opts.PermissionMode == "" {
 		opts.PermissionMode = permission.ModeDefault
 	}
-	s := &Session{opts: opts}
+	s := &Session{opts: opts, vision: llm.SupportsVision(opts.Provider)}
 	// Exactly one context manager. Compactor (host-supplied) wins over the
 	// built-in Compaction: a session holds a single compactor, so the two can
 	// never both run — which matters because they have incompatible contracts
@@ -451,7 +461,19 @@ type hookFirer interface {
 // Prompt appends a user message and streams the agent loop to completion. The
 // final event is KindResult; Session state is updated when the consumer reaches
 // it (FR-07.3).
-func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Event, error] {
+//
+// attachments are extra content blocks placed in the same user message, after the
+// text: images a host wants the model to look at
+// (`tool.ImageBlockFromFile`) and any other non-text block. They are only a
+// convenience for the host — the agent reads images itself through the Read tool.
+// A text-only provider omits them at the provider boundary, so this never fails a
+// request; OnWarn reports the configuration once.
+func (s *Session) Prompt(ctx context.Context, input string, attachments ...llm.ContentBlock) iter.Seq2[harness.Event, error] {
+	if len(attachments) > 0 && !s.vision && !s.visionWarned {
+		s.visionWarned = true
+		s.warn("image attachments were provided but the provider does not declare vision support " +
+			"(llm.Config.Vision); they are omitted from the request and image-reads are refused")
+	}
 	// Auto-inject memories relevant to this prompt (Phase 4).
 	if s.opts.Memory != nil && s.opts.Memory.AutoInject && s.opts.Memory.Store != nil {
 		max := s.opts.Memory.MaxInject
@@ -491,6 +513,12 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		}
 	}
 	userMsg := llm.UserText(input)
+	if len(attachments) > 0 {
+		content := make([]llm.ContentBlock, 0, len(attachments)+1)
+		content = append(content, llm.TextBlock(input))
+		content = append(content, attachments...)
+		userMsg = llm.Message{Role: llm.RoleUser, Content: content}
+	}
 	s.messages = append(s.messages, userMsg)
 	if s.writer != nil {
 		s.writer.RecordMessage(userMsg, llm.Usage{})
@@ -529,6 +557,7 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		TokenBudget:        s.opts.TokenBudget,
 		EscalateMaxTokens:  s.opts.EscalateMaxTokens,
 		NonStreaming:       s.opts.NonStreaming,
+		Vision:             s.vision,
 	}
 	if s.writer != nil {
 		in.Recorder = s.writer
@@ -551,13 +580,14 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 }
 
 // Run is a one-shot convenience: it creates a Session, runs a single prompt to
-// completion, and returns the assistant's final text (FR-07.4).
-func Run(ctx context.Context, opts Options, input string) (string, error) {
+// completion, and returns the assistant's final text (FR-07.4). attachments are
+// forwarded to Prompt.
+func Run(ctx context.Context, opts Options, input string, attachments ...llm.ContentBlock) (string, error) {
 	s := NewSession(opts)
 	defer s.Close()
 	var text string
 	var rerr error
-	for ev, err := range s.Prompt(ctx, input) {
+	for ev, err := range s.Prompt(ctx, input, attachments...) {
 		if err != nil {
 			return "", err
 		}

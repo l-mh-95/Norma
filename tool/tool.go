@@ -47,6 +47,12 @@ type ToolContext struct {
 	// DEBIAN_FRONTEND — see tool.nonInteractiveEnv), which override any value
 	// inherited for those four keys. Naming one here is how a host takes it back.
 	Env []string
+	// Vision reports that the model behind this run accepts image input, so an
+	// image-reading tool may return image content. It is fail-closed: the zero
+	// value means text-only, and a tool that would return an image must answer
+	// with an explanatory error instead of content the provider would reject.
+	// agentcore/subagent derive it from the provider (llm.SupportsVision).
+	Vision bool
 }
 
 func (tc *ToolContext) progress(msg string) {

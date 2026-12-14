@@ -12,12 +12,59 @@ import (
 
 type openaiProvider struct{ cfg Config }
 
+// SupportsVision reports the configured image capability. Chat Completions takes
+// images as image_url content parts on user messages — see Config.Vision.
+func (p *openaiProvider) SupportsVision() bool { return p.cfg.Vision }
+
 type oaMessage struct {
 	Role             string       `json:"role"`
 	Content          string       `json:"content,omitempty"`
 	ReasoningContent string       `json:"reasoning_content,omitempty"`
 	ToolCalls        []oaToolCall `json:"tool_calls,omitempty"`
 	ToolCallID       string       `json:"tool_call_id,omitempty"`
+	// Parts, when non-empty, replaces Content with a multi-part content array.
+	// Chat Completions accepts an array only for user messages, and the
+	// overwhelming majority of turns are text-only, so the plain string shape is
+	// preserved byte-for-byte whenever no image is present: gateways that only
+	// understand the classic string content keep working. MarshalJSON picks.
+	Parts []oaContentPart `json:"-"`
+}
+
+// oaContentPart is one entry of a multi-part message content array.
+type oaContentPart struct {
+	Type     string      `json:"type"` // "text" | "image_url"
+	Text     string      `json:"text,omitempty"`
+	ImageURL *oaImageURL `json:"image_url,omitempty"`
+}
+
+// oaImageURL is the image_url part payload. URL carries an http(s) URL or a
+// data: URL for an inline image.
+type oaImageURL struct {
+	URL string `json:"url"`
+}
+
+// MarshalJSON emits either the classic string content or the multi-part array,
+// never both. The plain branch is a type conversion to a method-less copy so this
+// method does not recurse.
+func (m oaMessage) MarshalJSON() ([]byte, error) {
+	if len(m.Parts) == 0 {
+		type plain oaMessage
+		return json.Marshal(plain(m))
+	}
+	type multipart struct {
+		Role             string          `json:"role"`
+		Content          []oaContentPart `json:"content"`
+		ReasoningContent string          `json:"reasoning_content,omitempty"`
+		ToolCalls        []oaToolCall    `json:"tool_calls,omitempty"`
+		ToolCallID       string          `json:"tool_call_id,omitempty"`
+	}
+	return json.Marshal(multipart{
+		Role:             m.Role,
+		Content:          m.Parts,
+		ReasoningContent: m.ReasoningContent,
+		ToolCalls:        m.ToolCalls,
+		ToolCallID:       m.ToolCallID,
+	})
 }
 
 type oaToolCall struct {
@@ -146,17 +193,44 @@ func toOpenAIMessages(system string, msgs []Message) []oaMessage {
 		case RoleUser:
 			var text strings.Builder
 			var toolMsgs []oaMessage
+			var parts []oaContentPart
+			var lifted []oaContentPart
 			for _, b := range m.Content {
 				switch b.Type {
 				case BlockText:
 					text.WriteString(b.Text)
+				case BlockImage:
+					// A top-level image on a user turn is expressible as an
+					// image_url part. Text accumulates until an image breaks the
+					// run, so the array preserves the original block order.
+					if s := text.String(); s != "" {
+						parts = append(parts, oaContentPart{Type: "text", Text: s})
+						text.Reset()
+					}
+					parts = append(parts, oaImageParts(b)...)
 				case BlockToolResult:
-					toolMsgs = append(toolMsgs, oaMessage{Role: "tool", ToolCallID: b.ToolUseID, Content: flattenText(b.Content)})
+					tm, images := oaToolResultMessage(b)
+					toolMsgs = append(toolMsgs, tm)
+					lifted = append(lifted, images...)
 				}
 			}
 			out = append(out, toolMsgs...)
 			if s := text.String(); s != "" {
-				out = append(out, oaMessage{Role: "user", Content: s})
+				parts = append(parts, oaContentPart{Type: "text", Text: s})
+			}
+			// A tool-result image cannot live in a role:tool message (its content
+			// must be a string), so it rides the user turn that follows the tool
+			// messages. Keeping it in the same request is what lets a Read of a
+			// PNG reach the model at all on this wire format.
+			parts = append(parts, lifted...)
+			switch {
+			case len(parts) == 0:
+				// nothing user-visible in this turn (images-only tool results were
+				// already lifted; an empty tail is simply not emitted)
+			case len(parts) == 1 && parts[0].Type == "text":
+				out = append(out, oaMessage{Role: "user", Content: parts[0].Text})
+			default:
+				out = append(out, oaMessage{Role: "user", Parts: parts})
 			}
 		}
 	}
@@ -245,6 +319,47 @@ func flattenText(blocks []ContentBlock) string {
 	return s.String()
 }
 
+// toolImageMarker tells the model where the picture in the next user turn came
+// from. Without it, an image lifted out of a tool result appears unattributed.
+const toolImageMarker = "[image attached in the following user message]"
+
+// unsupportedImageMarker replaces an image whose source cannot be expressed on
+// the wire at all, so the model is told something is missing rather than being
+// handed a turn that silently lost content.
+const unsupportedImageMarker = "[image omitted: unsupported image source]"
+
+// oaImageParts renders one image block as Chat Completions content parts: an
+// image_url part, or a text note when the source is not expressible.
+func oaImageParts(b ContentBlock) []oaContentPart {
+	url, ok := imageURLFor(b.Source)
+	if !ok {
+		return []oaContentPart{{Type: "text", Text: unsupportedImageMarker}}
+	}
+	return []oaContentPart{{Type: "image_url", ImageURL: &oaImageURL{URL: url}}}
+}
+
+// oaToolResultMessage renders one tool_result block as a role:tool message and
+// returns the images it carried, which the caller lifts into the following user
+// turn (a tool message's content must be a string). The tool text gains
+// toolImageMarker so the lifted image stays attributed.
+func oaToolResultMessage(b ContentBlock) (oaMessage, []oaContentPart) {
+	text := flattenText(b.Content)
+	var images []oaContentPart
+	for _, cb := range b.Content {
+		if cb.Type != BlockImage {
+			continue
+		}
+		images = append(images, oaImageParts(cb)...)
+	}
+	if len(images) > 0 {
+		if text != "" {
+			text += "\n"
+		}
+		text += toolImageMarker
+	}
+	return oaMessage{Role: "tool", ToolCallID: b.ToolUseID, Content: text}, images
+}
+
 func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
 	// A non-empty per-request override (req.Thinking) wins over Config.ThinkingType.
 	thinkingType := p.cfg.ThinkingType
@@ -256,7 +371,7 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, 
 	// same providers that then demand reasoning_content be echoed back.
 	thinking := thinkingType != "" || p.cfg.ReasoningEffort != ""
 
-	msgs := toOpenAIMessages(joinSystem(req.System), req.Messages)
+	msgs := toOpenAIMessages(joinSystem(req.System), p.cfg.requestMessages(req.Messages))
 	msgs = sanitizeOpenAIMessages(msgs, thinking)
 
 	body := oaReq{

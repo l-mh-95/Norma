@@ -32,6 +32,40 @@ func TestRecordAndLoadRoundTrip(t *testing.T) {
 	}
 }
 
+// An image message must survive the JSONL round trip intact: a resumed session
+// still has to be able to show the model what it was looking at. The payload is
+// stored inline (base64), which is the documented cost of this design.
+func TestImageMessageRoundTrips(t *testing.T) {
+	const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+	s := NewStore(t.TempDir())
+	w := s.NewWriter("sess", "")
+	img := llm.ImageBlockBase64(llm.MediaTypePNG, png)
+	w.RecordMessage(llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock("look"), img}}, llm.Usage{})
+	w.RecordMessage(llm.Message{Role: llm.RoleUser, Content: []llm.ContentBlock{{
+		Type:      llm.BlockToolResult,
+		ToolUseID: "t1",
+		Content:   []llm.ContentBlock{llm.TextBlock("[Image: a.png]"), img},
+	}}}, llm.Usage{})
+	if err := w.Err(); err != nil {
+		t.Fatalf("write err: %v", err)
+	}
+	recs, err := s.Load(s.MainPath("sess"))
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	msgs, _ := Messages(recs)
+	if len(msgs) != 2 {
+		t.Fatalf("messages = %d", len(msgs))
+	}
+	if b := msgs[0].Content[1]; b.Type != llm.BlockImage || b.Source == nil || b.Source.Data != png || b.Source.MediaType != llm.MediaTypePNG {
+		t.Fatalf("top-level image did not round trip: %+v", b)
+	}
+	nested := msgs[1].Content[0].Content[1]
+	if nested.Type != llm.BlockImage || nested.Source == nil || nested.Source.Data != png {
+		t.Fatalf("nested image did not round trip: %+v", nested)
+	}
+}
+
 // A boundary record is persisted for observability but skipped when
 // reconstructing the conversation (compaction rebuilds the working set itself).
 func TestBoundaryRecordSkippedInReconstruction(t *testing.T) {

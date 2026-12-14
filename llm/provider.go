@@ -125,6 +125,20 @@ type Config struct {
 	// themselves ("max_tokens" / "max_output_tokens").
 	MaxTokensField string
 
+	// Vision declares that the model behind this provider accepts image input.
+	// It is fail-closed on purpose: a provider cannot detect vision support over
+	// either wire format, and sending an image to a text-only model draws a 400
+	// on every turn of the conversation. When false, image blocks are projected
+	// to a text placeholder at the provider boundary (see StripImages) and the
+	// file tools refuse to return images (tool.ToolContext.Vision mirrors this).
+	Vision bool
+	// MaxRequestImageBytes bounds the accumulated wire cost of the images one
+	// request carries (base64 payload length, or URL length). Older images are
+	// replaced by a placeholder once the total exceeds it (see FitRequestImages),
+	// because a long session accumulates images and every turn re-sends all of
+	// them. 0 = default 20 MiB; negative = unbounded.
+	MaxRequestImageBytes int
+
 	limiter *rateLimiter // built from RateLimit by NewProvider; shared via the provider
 }
 
@@ -166,6 +180,53 @@ func (c Config) emptyRetryDelay(attempt int) time.Duration {
 		return c.EmptyResponseInterval
 	}
 	return expBackoff(attempt)
+}
+
+// defaultRequestImageBytes is the accumulated wire-cost budget one request's
+// images get when Config.MaxRequestImageBytes is unset.
+const defaultRequestImageBytes = 20 << 20
+
+// requestImageBudget is the effective per-request image byte budget
+// (0 = unlimited).
+func (c Config) requestImageBudget() int {
+	if c.MaxRequestImageBytes < 0 {
+		return 0
+	}
+	if c.MaxRequestImageBytes == 0 {
+		return defaultRequestImageBytes
+	}
+	return c.MaxRequestImageBytes
+}
+
+// requestMessages applies the two provider-boundary image projections every
+// adapter shares: images are replaced by placeholder text for a text-only model
+// (fail-closed), then the oldest images are shed until the rest fit the request
+// byte budget. Both are non-destructive — the caller's conversation state is
+// untouched, and Messages without images pass through identical.
+func (c Config) requestMessages(msgs []Message) []Message {
+	if !c.Vision {
+		msgs = StripImages(msgs)
+	}
+	return FitRequestImages(msgs, c.requestImageBudget())
+}
+
+// VisionProvider is optionally implemented by a Provider whose model accepts
+// image input. The harness and tools discover it by type assertion — the same
+// way AcceptsRawInput and ContextView are discovered — so declaring vision
+// support never widens the Provider interface for hosts implementing it.
+type VisionProvider interface {
+	SupportsVision() bool
+}
+
+// SupportsVision reports whether p declares image input support. Anything that
+// does not implement VisionProvider is treated as text-only (fail-closed), so a
+// tool never hands an image to a model that cannot receive one.
+func SupportsVision(p Provider) bool {
+	if p == nil {
+		return false
+	}
+	v, ok := p.(VisionProvider)
+	return ok && v.SupportsVision()
 }
 
 // Provider produces a completion, either streamed (Stream) or in a single

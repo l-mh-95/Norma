@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 
 	"github.com/Autumn-27/norma/llm"
@@ -19,6 +20,10 @@ import (
 
 // ToolName builds the three-segment MCP tool name.
 func ToolName(server, name string) string { return "mcp__" + server + "__" + name }
+
+// mcpImageOmitted stands in for an image content item when the model cannot
+// accept one.
+const mcpImageOmitted = "[image content omitted: the model does not accept image input]"
 
 // --- in-process server ---
 
@@ -231,19 +236,42 @@ func (c *Client) wrap(rt remoteTool) tool.CoreTool {
 			}
 			var res struct {
 				Content []struct {
-					Type string `json:"type"`
-					Text string `json:"text"`
+					Type     string `json:"type"`
+					Text     string `json:"text"`
+					Data     string `json:"data"`     // image content: base64 payload
+					MimeType string `json:"mimeType"` // image content: media type
 				} `json:"content"`
 				IsError bool `json:"isError"`
 			}
 			if err := json.Unmarshal(raw, &res); err != nil {
 				return tool.Errorf("Error: bad MCP response: " + err.Error()), nil
 			}
-			var text string
+			// Image content items become image blocks so a screenshot from an MCP
+			// tool (a browser driver, an office renderer) reaches a vision model as a
+			// picture rather than as a wall of base64 text. A text-only run gets a
+			// marker instead, for the same reason Read refuses.
+			var text strings.Builder
+			var images []llm.ContentBlock
 			for _, blk := range res.Content {
-				text += blk.Text
+				if blk.Type == "image" {
+					if tc != nil && tc.Vision && blk.Data != "" && llm.IsSupportedImageMediaType(blk.MimeType) {
+						images = append(images, llm.ImageBlockBase64(blk.MimeType, blk.Data))
+						continue
+					}
+					text.WriteString(mcpImageOmitted)
+					continue
+				}
+				text.WriteString(blk.Text)
 			}
-			return tool.Result{Content: []llm.ContentBlock{llm.TextBlock(tool.Capture(tc, text))}, IsError: res.IsError}, nil
+			var content []llm.ContentBlock
+			if s := text.String(); s != "" {
+				content = append(content, llm.TextBlock(tool.Capture(tc, s)))
+			}
+			content = append(content, images...)
+			if len(content) == 0 {
+				content = []llm.ContentBlock{llm.TextBlock("(no output)")}
+			}
+			return tool.Result{Content: content, IsError: res.IsError}, nil
 		},
 	})
 }

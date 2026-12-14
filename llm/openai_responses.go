@@ -23,6 +23,12 @@ import (
 // composes with the host's own transcript/compaction (no previous_response_id).
 type openaiResponsesProvider struct{ cfg Config }
 
+// SupportsVision reports the configured image capability. The Responses API
+// takes input_image content parts (on messages and on function_call_output), so
+// the only question is whether the model is declared vision-capable — see
+// Config.Vision.
+func (p *openaiResponsesProvider) SupportsVision() bool { return p.cfg.Vision }
+
 // ---- request ----
 
 type orReq struct {
@@ -44,14 +50,58 @@ type orReasoning struct {
 // orInputItem is a union: a message (Role+Content string, no Type) or a typed
 // function_call / function_call_output item. omitempty keeps each shape minimal
 // so the API sees exactly one well-formed variant per item.
+//
+// ContentParts and OutputParts are the multi-part forms: the Responses API takes
+// `content` as a string or an array of content parts, and a
+// function_call_output's `output` as a string or an array of parts (input_text /
+// input_image). They are only populated when images are present, so text-only
+// items keep the exact string shape they have always had.
 type orInputItem struct {
-	Type      string `json:"type,omitempty"`
-	Role      string `json:"role,omitempty"`
-	Content   string `json:"content,omitempty"`
-	CallID    string `json:"call_id,omitempty"`
-	Name      string `json:"name,omitempty"`
-	Arguments string `json:"arguments,omitempty"`
-	Output    string `json:"output,omitempty"`
+	Type         string          `json:"type,omitempty"`
+	Role         string          `json:"role,omitempty"`
+	Content      string          `json:"content,omitempty"`
+	ContentParts []orContentPart `json:"-"`
+	CallID       string          `json:"call_id,omitempty"`
+	Name         string          `json:"name,omitempty"`
+	Arguments    string          `json:"arguments,omitempty"`
+	Output       string          `json:"output,omitempty"`
+	OutputParts  []orContentPart `json:"-"`
+}
+
+// orContentPart is one entry of a multi-part input or output.
+type orContentPart struct {
+	Type     string `json:"type"` // "input_text" | "input_image"
+	Text     string `json:"text,omitempty"`
+	ImageURL string `json:"image_url,omitempty"`
+}
+
+// MarshalJSON emits the string variant unless a parts array was requested.
+func (it orInputItem) MarshalJSON() ([]byte, error) {
+	if len(it.ContentParts) == 0 && len(it.OutputParts) == 0 {
+		type plain orInputItem // method-less copy: no recursion, tags preserved
+		return json.Marshal(plain(it))
+	}
+	type wire struct {
+		Type      string `json:"type,omitempty"`
+		Role      string `json:"role,omitempty"`
+		Content   any    `json:"content,omitempty"`
+		CallID    string `json:"call_id,omitempty"`
+		Name      string `json:"name,omitempty"`
+		Arguments string `json:"arguments,omitempty"`
+		Output    any    `json:"output,omitempty"`
+	}
+	w := wire{Type: it.Type, Role: it.Role, CallID: it.CallID, Name: it.Name, Arguments: it.Arguments}
+	if len(it.ContentParts) > 0 {
+		w.Content = it.ContentParts
+	} else if it.Content != "" {
+		w.Content = it.Content
+	}
+	if len(it.OutputParts) > 0 {
+		w.Output = it.OutputParts
+	} else if it.Output != "" {
+		w.Output = it.Output
+	}
+	return json.Marshal(w)
 }
 
 type orTool struct {
@@ -65,7 +115,7 @@ func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) 
 	body := orReq{
 		Model:           p.cfg.Model,
 		Instructions:    joinSystem(req.System),
-		Input:           toResponsesInput(req.Messages),
+		Input:           toResponsesInput(p.cfg.requestMessages(req.Messages)),
 		MaxOutputTokens: req.MaxTokens,
 		Temperature:     req.Temperature,
 		Stream:          stream,
@@ -88,39 +138,107 @@ func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) 
 // tool_result becomes a function_call_output. Thinking blocks are dropped on
 // replay (mirrors the Chat Completions adapter's default and avoids echoing
 // provider-specific reasoning state the Responses API manages itself).
+//
+// Images use the multi-part forms this wire accepts: a message that carries one
+// becomes a content-parts array, and a tool_result carrying one becomes a
+// function_call_output whose output is a parts array. Anything without images
+// keeps the plain string shape, byte for byte.
 func toResponsesInput(msgs []Message) []orInputItem {
 	var out []orInputItem
 	for _, m := range msgs {
 		role := string(m.Role)
+		// Only a message with a top-level image needs the array form: nested
+		// images live inside a function_call_output item, not this message.
+		multipart := messageHasImage(m)
 		var text strings.Builder
-		// flushText emits accumulated text as a role message, preserving block
-		// order: a text block that precedes a tool_use/tool_result must appear
-		// before that item in the input array, not after it.
-		flushText := func() {
-			if s := text.String(); s != "" {
-				out = append(out, orInputItem{Role: role, Content: s})
-				text.Reset()
+		var parts []orContentPart
+		// flush emits accumulated text, preserving block order: a text block that
+		// precedes a tool_use/tool_result must appear before that item in the input
+		// array, not after it.
+		flush := func() {
+			s := text.String()
+			if s == "" {
+				return
 			}
+			text.Reset()
+			if multipart {
+				parts = append(parts, orContentPart{Type: "input_text", Text: s})
+				return
+			}
+			out = append(out, orInputItem{Role: role, Content: s})
+		}
+		// flushMessage emits a pending parts array. A no-op for string messages,
+		// whose text was already emitted by flush.
+		flushMessage := func() {
+			if len(parts) == 0 {
+				return
+			}
+			out = append(out, orInputItem{Role: role, ContentParts: parts})
+			parts = nil
+		}
+		// flushBeforeItem emits everything pending before a non-message item so the
+		// input array keeps chronological order even in a mixed message.
+		flushBeforeItem := func() {
+			flush()
+			flushMessage()
 		}
 		for _, b := range m.Content {
 			switch b.Type {
 			case BlockText:
 				text.WriteString(b.Text)
+			case BlockImage:
+				flush()
+				parts = append(parts, orImageParts(b)...)
 			case BlockToolUse:
-				flushText()
+				flushBeforeItem()
 				args := string(b.Input)
 				if strings.TrimSpace(args) == "" {
 					args = "{}"
 				}
 				out = append(out, orInputItem{Type: "function_call", CallID: b.ID, Name: b.Name, Arguments: args})
 			case BlockToolResult:
-				flushText()
-				out = append(out, orInputItem{Type: "function_call_output", CallID: b.ToolUseID, Output: flattenText(b.Content)})
+				flushBeforeItem()
+				out = append(out, orToolResultItem(b))
 			}
 		}
-		flushText()
+		flushBeforeItem()
 	}
 	return out
+}
+
+// orToolResultItem renders one tool_result as a function_call_output. When the
+// result carries images, `output` becomes a parts array — the Responses API
+// accepts input_image there, so a tool-produced image reaches the model without
+// a synthetic user turn (unlike Chat Completions).
+func orToolResultItem(b ContentBlock) orInputItem {
+	item := orInputItem{Type: "function_call_output", CallID: b.ToolUseID, Output: flattenText(b.Content)}
+	var images []orContentPart
+	for _, cb := range b.Content {
+		if cb.Type == BlockImage {
+			images = append(images, orImageParts(cb)...)
+		}
+	}
+	if len(images) == 0 {
+		return item
+	}
+	var parts []orContentPart
+	if item.Output != "" {
+		parts = append(parts, orContentPart{Type: "input_text", Text: item.Output})
+	}
+	parts = append(parts, images...)
+	item.Output = ""
+	item.OutputParts = parts
+	return item
+}
+
+// orImageParts renders one image block as Responses content parts: an input_image
+// part, or a text note when the source cannot be expressed on this wire.
+func orImageParts(b ContentBlock) []orContentPart {
+	url, ok := imageURLFor(b.Source)
+	if !ok {
+		return []orContentPart{{Type: "input_text", Text: unsupportedImageMarker}}
+	}
+	return []orContentPart{{Type: "input_image", ImageURL: url}}
 }
 
 func (p *openaiResponsesProvider) setHeaders(r *http.Request) {

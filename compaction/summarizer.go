@@ -33,7 +33,12 @@ func ProviderSummarizer(p llm.Provider, maxOutputTokens int, nonStreaming bool) 
 		maxOut = maxOutputTokens
 	}
 	return func(ctx context.Context, msgs []llm.Message) (string, error) {
-		work := pairForReplay(msgs)
+		// Images are projected to placeholder text before the summary request: a
+		// head of a few screenshots is dominated by base64 bytes and would risk
+		// overflowing the very request this compaction exists to shrink. Each
+		// image's banner text survives, so the summary still records which files
+		// were looked at.
+		work := llm.StripImages(pairForReplay(msgs))
 		var lastErr error
 		for attempt := 0; attempt <= maxPTLRetries; attempt++ {
 			raw, err := streamSummary(ctx, p, maxOut, work, nonStreaming)

@@ -1,10 +1,11 @@
 // Package llm defines a vendor-neutral message model and a pluggable Provider
-// interface, with adapters that speak the Anthropic Messages API and the OpenAI
-// Chat Completions API. The internal model mirrors Anthropic's content-block
-// shape (the richer superset, including thinking and structured tool results);
-// the OpenAI adapter translates at its boundary. This lets the harness be
-// written once against a single representation while remaining compatible with
-// any model reachable through either wire format.
+// interface, with adapters that speak the Anthropic Messages API, the OpenAI
+// Chat Completions API and the OpenAI Responses API. The internal model mirrors
+// Anthropic's content-block shape (the richer superset, including thinking,
+// images and structured tool results); the OpenAI adapters translate at their
+// boundary. This lets the harness be written once against a single
+// representation while remaining compatible with any model reachable through
+// any of those wire formats.
 package llm
 
 import "encoding/json"
@@ -23,6 +24,7 @@ type BlockType string
 const (
 	BlockText       BlockType = "text"
 	BlockThinking   BlockType = "thinking"
+	BlockImage      BlockType = "image"
 	BlockToolUse    BlockType = "tool_use"
 	BlockToolResult BlockType = "tool_result"
 )
@@ -40,6 +42,14 @@ type ContentBlock struct {
 	// the block in multi-turn history.
 	Thinking  string `json:"thinking,omitempty"`
 	Signature string `json:"signature,omitempty"`
+
+	// Image block: raster input for a vision-capable model. Source is the
+	// Anthropic image-source shape verbatim, because the Anthropic adapter
+	// marshals ContentBlock straight onto the Messages wire; the OpenAI adapters
+	// translate it to image_url/input_image at their boundary. Only User messages
+	// (and the tool_result blocks they carry) should hold one — no built-in
+	// provider produces image output.
+	Source *ImageSource `json:"source,omitempty"`
 
 	// ToolUse: a model request to invoke a tool.
 	ID    string          `json:"id,omitempty"`
@@ -78,6 +88,23 @@ type ContentBlock struct {
 	ToolUseID string         `json:"tool_use_id,omitempty"`
 	Content   []ContentBlock `json:"content,omitempty"`
 	IsError   bool           `json:"is_error,omitempty"`
+}
+
+// ImageSource is where an image block's bytes come from. The field set is
+// Anthropic's image-source shape (nested under the block's "source" key), which
+// both OpenAI-format adapters translate from: a base64 payload with its media
+// type, or a URL the provider fetches itself.
+type ImageSource struct {
+	// Type is "base64" or "url".
+	Type string `json:"type"`
+	// MediaType is required for base64 sources; one of the supported image
+	// media types (image/png, image/jpeg, image/gif, image/webp).
+	MediaType string `json:"media_type,omitempty"`
+	// Data is the base64-encoded payload for a base64 source. Its length is the
+	// wire cost of the image, which is what the request image budget counts.
+	Data string `json:"data,omitempty"`
+	// URL is the image location for a url source.
+	URL string `json:"url,omitempty"`
 }
 
 // TextBlock builds a text content block.

@@ -79,10 +79,18 @@ func estimateMessages(msgs []llm.Message) int {
 	total := 0
 	for _, m := range msgs {
 		for _, b := range m.Content {
+			if b.Type == llm.BlockImage {
+				total += llm.ImageTokenEstimate
+				continue
+			}
 			total += len(b.Text) / 4
 			total += len(b.Thinking) / 4
 			total += len(b.Input) / 4
 			for _, inner := range b.Content {
+				if inner.Type == llm.BlockImage {
+					total += llm.ImageTokenEstimate
+					continue
+				}
 				total += len(inner.Text) / 4
 			}
 		}

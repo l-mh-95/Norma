@@ -25,6 +25,23 @@ type Sidecar struct {
 	Origins map[string]origin
 	// ToolResultIsError preserves the error flag of a tool result.
 	ToolResultIsError map[string]bool
+	// Images holds image blocks, keyed by origin message index. noa's flat model
+	// is text-only: it has no content type for raster bytes, and turning one into
+	// text would either lose the picture or drag its base64 payload through the
+	// compression pipeline. Images therefore ride OUTSIDE the model — projected
+	// nowhere, re-attached to whichever message still rebuilds from their origin.
+	// A message that compression drops entirely drops its images with it, which is
+	// the same "detail is gone" outcome as any other compressed-away content.
+	Images map[int][]imageAt
+}
+
+// imageAt records where one image block sat inside its original message, so
+// reassembly can put it back in place: at the message's top level, or nested
+// inside a tool_result (the shape the Read tool produces).
+type imageAt struct {
+	blkIdx int
+	nested bool
+	block  llm.ContentBlock
 }
 
 func newSidecar() *Sidecar {
@@ -32,6 +49,7 @@ func newSidecar() *Sidecar {
 		Signatures:        map[string]string{},
 		Origins:           map[string]origin{},
 		ToolResultIsError: map[string]bool{},
+		Images:            map[int][]imageAt{},
 	}
 }
 
@@ -63,6 +81,21 @@ func Project(msgs []llm.Message) ([]noa.CoreMessage, *Sidecar) {
 
 	for mi, m := range msgs {
 		for bi, b := range m.Content {
+			// Images are recorded for pass-through before projection, both at the
+			// top level (a host attachment) and inside a tool_result (a Read of an
+			// image file). projectBlock has no representation for them, so without
+			// this the picture would silently disappear from every request.
+			if b.Type == llm.BlockImage {
+				sc.Images[mi] = append(sc.Images[mi], imageAt{blkIdx: bi, block: b})
+				continue
+			}
+			if b.Type == llm.BlockToolResult {
+				for _, cb := range b.Content {
+					if cb.Type == llm.BlockImage {
+						sc.Images[mi] = append(sc.Images[mi], imageAt{blkIdx: bi, nested: true, block: cb})
+					}
+				}
+			}
 			core, ok := projectBlock(m.Role, b, toolNameByCallID)
 			if !ok {
 				continue
@@ -190,7 +223,7 @@ func Reassemble(cores []noa.CoreMessage, originals []llm.Message, sc *Sidecar, o
 		}
 		i = j
 
-		if rebuilt, ok := rebuildMessage(originals[o.msgIdx], group, sc, opts); ok {
+		if rebuilt, ok := rebuildMessage(o.msgIdx, originals[o.msgIdx], group, sc, opts); ok {
 			out = append(out, rebuilt)
 		}
 	}
@@ -201,9 +234,11 @@ func Reassemble(cores []noa.CoreMessage, originals []llm.Message, sc *Sidecar, o
 	return dropEmpty(out)
 }
 
-// rebuildMessage reconstructs one host message from the cores that survived.
-func rebuildMessage(orig llm.Message, group []noa.CoreMessage, sc *Sidecar, opts ReassembleOptions) (llm.Message, bool) {
+// rebuildMessage reconstructs one host message from the cores that survived,
+// re-attaching any images project had to leave out of the flat model.
+func rebuildMessage(msgIdx int, orig llm.Message, group []noa.CoreMessage, sc *Sidecar, opts ReassembleOptions) (llm.Message, bool) {
 	var content []llm.ContentBlock
+	var origins []int
 	for _, c := range group {
 		o, ok := sc.Origins[c.ID]
 		if !ok || o.blkIdx >= len(orig.Content) {
@@ -211,11 +246,48 @@ func rebuildMessage(orig llm.Message, group []noa.CoreMessage, sc *Sidecar, opts
 		}
 		b := orig.Content[o.blkIdx]
 		content = append(content, rebuildBlock(b, c, sc, opts))
+		origins = append(origins, o.blkIdx)
 	}
+	content = attachImages(content, origins, sc.Images[msgIdx])
 	if len(content) == 0 {
 		return llm.Message{}, false
 	}
 	return llm.Message{Role: orig.Role, Content: content}, true
+}
+
+// attachImages puts each recorded image back where it came from: a nested image
+// is appended to the tool_result block rebuilt from the same original block, and
+// a top-level image is inserted at its original position among the surviving
+// blocks (so a host's text-then-image ordering is preserved). origins[i] is the
+// original block index of content[i].
+func attachImages(content []llm.ContentBlock, origins []int, images []imageAt) []llm.ContentBlock {
+	for _, im := range images {
+		if im.nested {
+			for p := range content {
+				if origins[p] != im.blkIdx || content[p].Type != llm.BlockToolResult {
+					continue
+				}
+				inner := append([]llm.ContentBlock(nil), content[p].Content...)
+				content[p].Content = append(inner, im.block)
+				break
+			}
+			continue
+		}
+		pos := len(content)
+		for p := range content {
+			if origins[p] > im.blkIdx {
+				pos = p
+				break
+			}
+		}
+		content = append(content, llm.ContentBlock{})
+		copy(content[pos+1:], content[pos:])
+		content[pos] = im.block
+		origins = append(origins, 0)
+		copy(origins[pos+1:], origins[pos:])
+		origins[pos] = im.blkIdx
+	}
+	return content
 }
 
 // rebuildBlock restores one content block, writing back any rewrite the

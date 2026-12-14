@@ -14,8 +14,8 @@ import (
 func NewRead() CoreTool {
 	return Build(Spec{
 		Name:        "Read",
-		Description: "Reads a file from the local filesystem and returns its contents with line numbers. Use offset/limit for large files. Always read a file before editing it.",
-		Prompt:      "file_path may be absolute or relative to the working directory. Output lines are prefixed with their 1-based line number.",
+		Description: "Reads a file from the local filesystem. Text files come back with line numbers; PNG, JPEG, GIF and WebP images come back as the image itself so you can look at them. Use offset/limit for large text files. Always read a file before editing it.",
+		Prompt:      "file_path may be absolute or relative to the working directory. Output lines are prefixed with their 1-based line number. Images are recognized by their bytes, not their name, and large images are downscaled automatically — never install image libraries or build thumbnails just to inspect an image; offset/limit do not apply to images.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
@@ -50,6 +50,23 @@ func runRead(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	}
 	if info.IsDir() {
 		return Errorf(fmt.Sprintf("Error: %s is a directory, not a file. Use LS or Glob to list its contents.", in.FilePath)), nil
+	}
+	// An image is recognized by its bytes: a PNG renamed to .jpg, or a screenshot
+	// saved without an extension, must still work. A file whose extension claims an
+	// image but whose bytes are not one is reported as such rather than shown as
+	// generic binary noise.
+	declared, declaredImage := imageExtensionTypes[imageExtension(in.FilePath)]
+	if mediaType, isImage := sniffImagePath(path); isImage {
+		if declaredImage && declared != mediaType {
+			return Errorf(fmt.Sprintf(
+				"Error: %s has a %s extension but its bytes are %s; rename it to match its actual format or convert it to PNG/JPEG/GIF/WebP",
+				in.FilePath, imageExtension(in.FilePath), mediaType)), nil
+		}
+		return readImageFile(tc, in.FilePath, path, mediaType, info.Size())
+	} else if declaredImage {
+		return Errorf(fmt.Sprintf(
+			"Error: %s has a %s extension but its bytes are not a PNG/JPEG/GIF/WebP image; the file may be truncated or corrupt",
+			in.FilePath, imageExtension(in.FilePath))), nil
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {

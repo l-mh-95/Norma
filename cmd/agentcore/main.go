@@ -34,6 +34,7 @@ func main() {
 		apiKey       = flag.String("api-key", "", "API key (else ANTHROPIC_API_KEY / OPENAI_API_KEY)")
 		systemFile   = flag.String("system", "", "path to a system prompt file (else a built-in coding prompt)")
 		workDir      = flag.String("dir", "", "working directory for tools (default cwd)")
+		vision       = flag.Bool("vision", false, "declare that the model accepts images (enables Read on image files and image attachments)")
 		yes          = flag.Bool("yes", false, "auto-approve all tool calls (bypass permission)")
 		maxTurns     = flag.Int("max-turns", 50, "max model round-trips per message")
 		oneShot      = flag.String("p", "", "run a single prompt and exit")
@@ -63,6 +64,7 @@ func main() {
 		BaseURL: *baseURL,
 		APIKey:  *apiKey,
 		Model:   *model,
+		Vision:  *vision,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -88,7 +90,7 @@ func main() {
 	defer stop()
 
 	if *oneShot != "" {
-		runTurn(ctx, sess, *oneShot)
+		runTurn(ctx, sess, *oneShot, nil)
 		return
 	}
 
@@ -110,14 +112,28 @@ func main() {
 		case line == "/reset":
 			sess.Reset()
 			fmt.Println("(history cleared)")
+		case strings.HasPrefix(line, "/image "):
+			// /image <path> [prompt...] — attach a local picture to one prompt.
+			rest := strings.TrimSpace(strings.TrimPrefix(line, "/image "))
+			path, prompt, _ := strings.Cut(rest, " ")
+			prompt = strings.TrimSpace(prompt)
+			if prompt == "" {
+				prompt = "Describe this image."
+			}
+			img, err := tool.ImageBlockFromFile(path)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error: %v\n", err)
+				continue
+			}
+			runTurn(ctx, sess, prompt, []llm.ContentBlock{img})
 		default:
-			runTurn(ctx, sess, line)
+			runTurn(ctx, sess, line, nil)
 		}
 	}
 }
 
-func runTurn(ctx context.Context, sess *agentcore.Session, input string) {
-	for ev, err := range sess.Prompt(ctx, input) {
+func runTurn(ctx context.Context, sess *agentcore.Session, input string, attachments []llm.ContentBlock) {
+	for ev, err := range sess.Prompt(ctx, input, attachments...) {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "\n[error: %v]\n", err)
 			return

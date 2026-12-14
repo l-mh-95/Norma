@@ -132,6 +132,9 @@ func run(ctx context.Context, cfg Config, def Definition, agentType, prompt, wor
 		PermissionMode: def.PermissionMode,
 		CanUseTool:     cfg.CanUseTool,
 		Hooks:          cfg.Hooks,
+		// A child run inherits the model route, so it inherits its image capability:
+		// a subagent on a vision model may return images from its tools.
+		Vision: llm.SupportsVision(cfg.Provider),
 	}
 	// Persist this run to its own sidechain under the parent session.
 	if cfg.Transcript != nil {

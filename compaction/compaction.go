@@ -132,37 +132,45 @@ func (c *Compactor) count(msgs []llm.Message, lastInputTokens int) int {
 
 // EstimateTokens approximates the token footprint of messages (~4 chars/token),
 // counting each block by type (text, thinking text, tool_use name+input, and
-// nested tool_result content). Mirrors claude-code roughTokenCountEstimation
-// (without the 4/3 scale, which count applies).
+// nested tool_result content). Images carry a fixed estimate instead of their
+// base64 length — the payload is not text, and counting it as a quarter of its
+// encoded size would overstate the context by two orders of magnitude. Mirrors
+// claude-code roughTokenCountEstimation (without the 4/3 scale, which count
+// applies).
 func EstimateTokens(msgs []llm.Message) int {
-	chars := 0
+	chars, images := 0, 0
 	for _, m := range msgs {
 		for _, b := range m.Content {
-			chars += blockChars(b)
+			c, i := blockCost(b)
+			chars += c
+			images += i
 		}
 	}
-	return chars / 4
+	return chars/4 + images*llm.ImageTokenEstimate
 }
 
-// blockChars is the per-block character footprint. A Norma ContentBlock has no
-// image/document type; if one is added, its fixed 2000-token cost (claude-code
-// IMAGE_MAX_TOKEN_SIZE) would be added here.
-func blockChars(b llm.ContentBlock) int {
+// blockCost is the per-block footprint in text characters plus image count.
+// imageTokenEstimate documents the fixed per-image cost; images are counted
+// separately because that cost is not a character count.
+func blockCost(b llm.ContentBlock) (chars, images int) {
 	switch b.Type {
 	case llm.BlockText:
-		return len(b.Text)
+		return len(b.Text), 0
 	case llm.BlockThinking:
-		return len(b.Thinking)
+		return len(b.Thinking), 0
+	case llm.BlockImage:
+		return 0, 1
 	case llm.BlockToolUse:
-		return len(b.Name) + len(b.Input)
+		return len(b.Name) + len(b.Input), 0
 	case llm.BlockToolResult:
-		n := 0
 		for _, cb := range b.Content {
-			n += blockChars(cb)
+			c, i := blockCost(cb)
+			chars += c
+			images += i
 		}
-		return n
+		return chars, images
 	default:
-		return len(b.Text)
+		return len(b.Text), 0
 	}
 }
 
@@ -272,7 +280,7 @@ func (c *Compactor) microCompact(msgs []llm.Message) ([]llm.Message, bool) {
 				if nc == nil {
 					nc = append([]llm.ContentBlock(nil), out[i].Content...)
 				}
-				nc[j].Content = []llm.ContentBlock{llm.TextBlock(microClearedMessage)}
+				nc[j].Content = clearedContent(b.Content)
 				changed = true
 			}
 		}
@@ -286,8 +294,34 @@ func (c *Compactor) microCompact(msgs []llm.Message) ([]llm.Message, bool) {
 	return out, true
 }
 
+// clearedContent is what a cleared tool result body becomes. An image-bearing
+// result keeps its leading text block: that banner names the file and its
+// dimensions, which is the pointer the model needs to re-read the picture.
+// Dropping it along with the pixels would leave "content cleared" pointing at
+// nothing.
+func clearedContent(blocks []llm.ContentBlock) []llm.ContentBlock {
+	for _, b := range blocks {
+		if b.Type != llm.BlockImage {
+			continue
+		}
+		if blocks[0].Type == llm.BlockText && blocks[0].Text != "" {
+			return []llm.ContentBlock{blocks[0], llm.TextBlock(microClearedMessage)}
+		}
+		break
+	}
+	return []llm.ContentBlock{llm.TextBlock(microClearedMessage)}
+}
+
+// isCleared reports whether a tool result body has already been cleared: the
+// settled single marker, or — for a result that held an image — its preserved
+// banner followed by the marker. Recognizing the two-block form keeps clearing
+// idempotent; otherwise a second pass would drop the banner.
 func isCleared(blocks []llm.ContentBlock) bool {
-	return len(blocks) == 1 && blocks[0].Type == llm.BlockText && blocks[0].Text == microClearedMessage
+	if len(blocks) == 0 || len(blocks) > 2 {
+		return false
+	}
+	last := blocks[len(blocks)-1]
+	return last.Type == llm.BlockText && last.Text == microClearedMessage
 }
 
 // --- AutoCompact: non-destructive boundary + summary ---

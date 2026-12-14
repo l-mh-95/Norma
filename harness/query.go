@@ -43,8 +43,14 @@ type QueryInput struct {
 	// to the host — they are surfaced once, when the full response arrives, rather
 	// than incrementally. Zero value = streaming (unchanged default).
 	NonStreaming bool
-	WorkingDir   string
-	AgentID      string
+	// Vision reports that the model accepts image input, so tools may return image
+	// content (tool.ToolContext.Vision). It is derived from the provider by the
+	// owners of this struct (agentcore, subagent); the zero value is text-only and
+	// makes an image-reading tool answer with an explanatory error instead of
+	// content the provider would reject.
+	Vision     bool
+	WorkingDir string
+	AgentID    string
 	// ToolOutputDir, when set, makes oversized tool output spill to a file there
 	// (full content kept) instead of being discarded; MaxToolOutputChars sets the
 	// per-tool output budget (head size; 0 = default 30000). See tool.Capture.
